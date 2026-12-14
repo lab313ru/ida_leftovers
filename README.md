@@ -1,6 +1,6 @@
 # Leftovers
 
-Leftovers is an IDAPython plugin for **IDA Pro 9.5+** that tracks unreferenced functions, unreferenced data, and code outside functions. It also lets you record how a game reads consecutive data items, such as animation frames or script commands, without adding native IDA cross-references.
+Leftovers is an IDAPython plugin for **IDA Pro 9.5+** that finds unreferenced functions and data, orphaned instructions, gaps in disassembly, and code with no known execution path. It also lets you record how a game reads consecutive data items, such as animation frames or script commands, without adding native IDA cross-references.
 
 ![Leftovers showing loose code, functions, and data in bank C1 of Clock Tower for the SNES](docs/images/clock-tower-overview.png)
 
@@ -28,12 +28,42 @@ The plugin uses IDA's bundled IDAPython and PySide6. It was tested on Windows x6
 | Category | When an item appears |
 | --- | --- |
 | 🔵 Function | No explicit code or data reference enters any function chunk from outside the function. Internal branches and recursive calls do not count. |
-| 🟢 Data | A defined item has no incoming explicit reference or manual link. A reference to any byte in an array or structure counts for the whole item. |
+| 🟢 Data | A defined item outside functions has no incoming explicit reference or manual link. A reference to any byte in an array or structure counts for the whole item. |
 | 🟠 Loose code | IDA has decoded instructions outside every function chunk. Adjacent instructions form one row until a gap, segment boundary, or named instruction starts a new row. |
+| 🔴 Unreachable code | Instructions belong to a function but no known execution path reaches them. Details identify the owning function. |
+| 🟣 Embedded data | A function chunk contains defined data or loaded, undefined bytes. Defined items show their reference status. Undefined ranges show a hex preview. |
+| 🩵 Undefined bytes | Loaded bytes outside functions have no defined item. The row gives the start address, length and up to eight preview bytes. |
+| 🟡 Suspicious function boundaries | Execution falls through from an adjacent function into an entry with no explicit external reference. Leftovers excludes declared entry points and fall-through from tail chunks. This category takes precedence over **Function**. |
 
 **A finding is a lead, not proof that the game never uses the item.** Bank switching, computed jumps, and encoded pointers can hide real uses from IDA. Ordinary instruction fall-through does not count as an explicit reference.
 
-Leftovers skips unknown bytes, alignment items, external segments, group segments, absolute-symbol segments, and segments with no initialized bytes. In a partially initialized segment, defined but uninitialized items still qualify.
+Leftovers skips alignment items, external segments, group segments, absolute-symbol segments, and segments with no initialized bytes. In a partially initialized segment, defined but uninitialized items still qualify.
+
+### Reading gaps and control flow
+
+In the *Clock Tower* database, `C011EC` is a single undefined byte between functions. The next finding starts at `C01796` and runs through `C0179B` inclusive. These ranges can contain instructions, tables, graphics or padding. Leftovers leaves their interpretation to you.
+
+![Undefined bytes in Clock Tower showing 6B at C011EC and a six-byte range at C01796](docs/images/clock-tower-undefined.png)
+
+Inside a function, the same kind of gap appears under **Embedded data**. The scan respects individual function chunks, including shared tails. Bytes between disjoint chunks are outside the function.
+
+![Embedded data showing undefined ranges and their owning functions in Clock Tower](docs/images/clock-tower-embedded.png)
+
+The reachability check starts at function entries, IDA entry points, known offset targets and incoming code paths from loose instructions. It follows IDA's fall-through, call, branch and resolved switch edges. Even a function with no callers is analyzed from its own entry.
+
+Indirect control transfers can escape this analysis. For example, a 65C816 game can push a return address before transferring control via `RTS` or `RTL`. If Leftovers finds a nearby `PEA` with the expected return value, it labels the finding **Possible stacked return** for review.
+
+![Four Clock Tower ranges with no known flow path, all flagged as possible stacked returns](docs/images/clock-tower-unreachable.png)
+
+In *Clock Tower*, the range `C01B0E–C01B1D` lies inside `sub_C01AEA`. IDA shows no incoming flow to `C01B0E`, but `PEA.W $1B0D` at `C01B07` pushes the address one byte before it. A later `RTS` could resume execution at `C01B0E`.
+
+### Suspicious function boundaries
+
+Select **Suspicious function boundaries** to look for places where IDA may have split a routine. In *Clock Tower*, the last instruction of `sub_C01AAA` at `C01AAE` can fall through to `C01AB0` or branch to `C01AC2`. Both paths enter the same neighboring function. The branch into its body explains why the ordinary **Function** check misses it.
+
+![Three suspicious function boundaries in Clock Tower with the preceding instruction and branch targets](docs/images/clock-tower-boundaries.png)
+
+Fall-through can be intentional. Check for indirect callers before changing a boundary. Leftovers never merges functions.
 
 ## Reviewing results
 
@@ -50,7 +80,7 @@ Right-click a data row in Leftovers, or right-click a defined data item in the d
 
 | Action | Effect |
 | --- | --- |
-| **Connect to next item** | Counts one incoming link to the immediately adjacent data item. The target drops out of the unreferenced data list. |
+| **Connect to next item** | Counts one incoming link to the immediately adjacent data item. The target drops out of the unreferenced data list. Embedded items stay visible with their updated reference status. |
 | **Mark as stopper** | Records the current item as a terminator and replaces its outgoing manual link, if any. Incoming links remain intact. |
 | **Clear mark** | Removes the current item's outgoing link or stopper. |
 
@@ -84,3 +114,13 @@ The same search now shows **11 findings instead of 14**. The three links account
 Open **Marks…** to review all marks, including those absent from the results. Double-click a mark to jump to it, or select rows and choose **Clear selected**. Changing the source item's size deactivates its mark. Restoring the original layout can reactivate it.
 
 Scanning is read-only. Adding or clearing a mark updates the private netnode `$ ida_leftovers.manual.v1` in the current IDB. Save the database to keep your marks. ROM bytes and native IDA cross-references stay unchanged.
+
+## Integration test
+
+From the repository root, run [the test runner](tests/run.py) with a standalone Python 3 interpreter and the path to your IDA GUI executable.
+
+```sh
+python tests/run.py "/path/to/ida"
+```
+
+The runner launches IDA with a temporary user profile and a synthetic Z80 ROM. It checks detection, filtering, live updates, and manual marks. It also verifies that adding a pointer to a suspicious function entry clears the warning. Run the test through the runner only. The GUI helper edits the test database and exits IDA.

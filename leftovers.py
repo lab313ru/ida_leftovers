@@ -18,12 +18,15 @@ import ida_nalt
 import ida_netnode as NN
 import ida_segment as S
 import ida_typeinf
+import ida_ua
 import ida_xref
 import idautils
 
 TITLE = "Leftovers"
 FUNCTION, DATA, LOOSE = "Function", "Data", "Loose code"
-KINDS = (FUNCTION, DATA, LOOSE)
+UNREACHABLE, EMBEDDED, UNDEFINED = "Unreachable code", "Embedded data", "Undefined bytes"
+BOUNDARY = "Suspicious function boundaries"
+KINDS = (FUNCTION, DATA, LOOSE, UNREACHABLE, EMBEDDED, UNDEFINED, BOUNDARY)
 HEADERS = ("Address", "Category", "Segment", "Size", "Name", "Details")
 SKIP = (S.SEG_XTRN, S.SEG_GRP, S.SEG_ABSSYM)
 NODE = "$ ida_leftovers.manual.v1"
@@ -145,6 +148,72 @@ def unused_function(ea):
     return True
 
 
+def owner_name(owner):
+    return ida_name.get_ea_name(owner) or f"{owner:08X}"
+
+
+def boundary_details(ea, flags, segment_start):
+    """Look for a split in a continuous instruction stream at a function entry."""
+    if not B.is_flow(flags) or ea == segment_start:
+        return None
+    prev = B.prev_head(ea, segment_start)
+    if (prev == api.BADADDR or not B.is_code(B.get_flags(prev))
+            or B.get_item_end(prev) != ea or F.function_contains(ea, prev)):
+        return None
+    source = F.get_func_start(prev)
+    if source == api.BADADDR or F.is_function_tail(prev):
+        return None
+    # A caller or pointer to the entry is evidence of an independent routine.
+    # A branch into the body does not establish a separate entry at ea.
+    if any(not F.function_contains(ea, x.frm)
+           for x in idautils.XrefsTo(ea, ida_xref.XREF_NOFLOW)):
+        return None
+    reason = f"Fall-through from {owner_name(source)} at {prev:X}"
+    for x in idautils.XrefsFrom(prev, ida_xref.XREF_NOFLOW):
+        if (x.iscode and x.type in (ida_xref.fl_JN, ida_xref.fl_JF)
+                and x.to != ea and F.get_fchunk_start(x.to) == ea):
+            reason += f"  ·  branch to {x.to:X}"
+            break
+    return reason
+
+
+def has_entry_ref(ea, flags):
+    # Jump-table offsets and branches from loose code can enter mid-function.
+    # Ordinary data reads of instruction bytes are not execution paths.
+    if flags & B.FF_REF:
+        for x in idautils.XrefsTo(ea, ida_xref.XREF_NOFLOW):
+            if x.iscode:
+                if F.get_func_start(x.frm) == api.BADADDR:
+                    return True
+            elif x.type == ida_xref.dr_O:
+                return True
+    return False
+
+
+def flow_details(ea, chunk):
+    details = f"No IDA path in {owner_name(F.get_func_start(ea))}"
+    prev = B.prev_head(ea, chunk)
+    if prev == api.BADADDR or B.get_item_end(prev) != ea or not B.is_code(B.get_flags(prev)):
+        return details
+    mnemonic = (ida_ua.print_insn_mnem(prev) or "").upper()
+    if mnemonic not in ("RTS", "RTL"):
+        return details
+    # 65C816 code can push a continuation minus one before an indirect call.
+    # This is evidence for review, never a reason to synthesize a flow edge.
+    insn = ida_ua.insn_t()
+    for _ in range(12):
+        cursor = B.prev_head(prev, chunk)
+        if (cursor == api.BADADDR or B.get_item_end(cursor) != prev
+                or not B.is_code(B.get_flags(cursor)) or not B.is_flow(B.get_flags(prev))):
+            break
+        op = (ida_ua.print_insn_mnem(cursor) or "").upper().split(".")[0]
+        if (op == "PEA" and ida_ua.decode_insn(insn, cursor)
+                and (insn.ops[0].value & 0xFFFF) == ((ea - 1) & 0xFFFF)):
+            return f"Possible stacked return after {mnemonic}  ·  {owner_name(F.get_func_start(ea))}"
+        prev = cursor
+    return f"{details}  ·  after {mnemonic}"
+
+
 class Scan:
     def __init__(self):
         self.rows = []
@@ -152,6 +221,8 @@ class Scan:
         self.targets = {ea + (v >> 1) for ea, v in self.marks.items() if active_mark(ea, v) == LINK}
         self.segment = ""
         self.struct_names = {}
+        self.pending = set()
+        self.roots = []
         self.entries = {ida_ida.inf_get_start_ea()}
         self.entries.update(ea for _, _, ea, _ in idautils.Entries())
 
@@ -167,9 +238,9 @@ class Scan:
     def add(self, ea, category, size, details=""):
         flags = B.get_flags(ea)
         name = ida_name.get_ea_name(ea, ida_name.GN_LOCAL) or ""
-        is_structure = category == DATA and B.is_struct(flags)
-        if category == DATA and is_structure:
-            details = f"Structure  {self.structure_name(ea)}".rstrip()
+        is_structure = category in (DATA, EMBEDDED) and B.is_struct(flags)
+        if is_structure:
+            details = "  ·  ".join(filter(None, (f"Structure  {self.structure_name(ea)}".rstrip(), details)))
             if not B.is_loaded(ea):
                 details += " (uninitialized)"
         if ea in self.marks:
@@ -177,6 +248,64 @@ class Scan:
         if ea in self.entries:
             details = ("Entry  " + details).strip()
         self.rows.append(Finding(ea, category, self.segment, size, name, details, is_structure))
+
+    def gap(self, ea, stop):
+        """Split the space between IDA item heads at holes and chunk boundaries."""
+        while ea < stop:
+            if not B.is_loaded(ea):
+                ea = B.next_inited(ea, stop)
+                if ea >= stop:
+                    return
+            if not B.is_unknown(B.get_flags(ea)):
+                ea = max(ea + 1, B.get_item_end(ea))
+                continue
+            chunk = F.fchunk_info_t()
+            inside = F.get_fchunk_info(chunk, ea)
+            boundary = chunk.end_ea if inside else F.get_next_fchunk_ea(ea)
+            limit = B.calc_max_item_end(ea, B.ITEM_END_INITED | B.ITEM_END_NAME | B.ITEM_END_XREF)
+            end = max(ea + 1, min(stop, boundary, limit))
+            preview = " ".join(f"{B.get_wide_byte(i):02X}" for i in range(ea, min(end, ea + 8)))
+            if end - ea > 8:
+                preview += " …"
+            if inside:
+                self.add(ea, EMBEDDED, end - ea,
+                         f"Undefined in {owner_name(F.get_func_start(ea))}  ·  {preview}")
+            else:
+                self.add(ea, UNDEFINED, end - ea, preview)
+            ea = end
+            yield
+
+    def find_unreachable(self):
+        # Use a common worklist so a shared tail reached from any parent is live.
+        # IDA supplies fall-through, call, branch and resolved switch edges.
+        self.segment = "control flow"
+        while self.roots:
+            for _ in range(256):
+                if not self.roots:
+                    break
+                ea = self.roots.pop()
+                if ea not in self.pending:
+                    continue
+                self.pending.remove(ea)
+                for target in idautils.CodeRefsFrom(ea, True):
+                    if target in self.pending:
+                        self.roots.append(target)
+            yield
+
+        previous_end = previous_chunk = None
+        for i, ea in enumerate(sorted(self.pending)):
+            if i % 128 == 0:
+                yield
+            chunk = F.get_fchunk_start(ea)
+            end = B.get_item_end(ea)
+            if ea == previous_end and chunk == previous_chunk and not B.has_any_name(B.get_flags(ea)):
+                row = self.rows[-1]
+                self.rows[-1] = row._replace(size=end - row.ea)
+            else:
+                self.segment = S.get_segment_name(ea)
+                self.add(ea, UNREACHABLE, end - ea, flow_details(ea, chunk))
+            previous_end, previous_chunk = end, chunk
+        self.pending.clear()
 
     def run(self):
         for start in list(idautils.Segments()):
@@ -191,29 +320,51 @@ class Scan:
             self.segment = S.get_segm_name(seg)
             del seg
             loose_end = None
+            cursor = start
             for i, ea in enumerate(idautils.Heads(start, stop)):
                 if i % 128 == 0:
                     yield
+                if cursor < ea:
+                    yield from self.gap(cursor, ea)
+                cursor = B.get_item_end(ea)
                 flags = B.get_flags(ea)
                 if B.is_code(flags):
                     owner = F.get_func_start(ea)
                     if owner == api.BADADDR:
-                        end = B.get_item_end(ea)
+                        end = cursor
                         if loose_end == ea and not B.has_any_name(flags):
                             row = self.rows[-1]
                             self.rows[-1] = row._replace(size=end - row.ea)
                         else:
                             self.add(ea, LOOSE, end - ea, "Outside functions")
                         loose_end = end
-                    elif owner == ea and (yield from unused_function(ea)):
-                        ff = F.get_func_flags(ea)
-                        kind = "Library" if ff & F.FUNC_LIB else "Thunk" if ff & F.FUNC_THUNK else ""
-                        self.add(ea, FUNCTION, F.calc_func_size_ea(ea), kind)
+                    else:
+                        self.pending.add(ea)
+                        if (owner == ea or ea in self.entries or has_entry_ref(ea, flags)
+                                or (ea == loose_end and B.is_flow(flags))):
+                            self.roots.append(ea)
+                        if owner == ea:
+                            reason = None if ea in self.entries else boundary_details(ea, flags, start)
+                            if reason:
+                                self.add(ea, BOUNDARY, F.calc_func_size_ea(ea), reason)
+                            elif (yield from unused_function(ea)):
+                                ff = F.get_func_flags(ea)
+                                kind = "Library" if ff & F.FUNC_LIB else "Thunk" if ff & F.FUNC_THUNK else ""
+                                self.add(ea, FUNCTION, F.calc_func_size_ea(ea), kind)
                 elif B.is_data(flags) and not B.is_align(flags):
-                    end = B.get_item_end(ea)
-                    if ea not in self.targets and not (yield from referenced(ea, end)):
-                        kind = "String" if B.is_strlit(flags) else "Uninitialized" if not B.is_loaded(ea) else ""
-                        self.add(ea, DATA, end - ea, kind)
+                    owner = F.get_func_start(ea)
+                    used = ea in self.targets or (yield from referenced(ea, cursor))
+                    kind = "String" if B.is_strlit(flags) else "Uninitialized" if not B.is_loaded(ea) else ""
+                    if owner != api.BADADDR:
+                        state = "Referenced" if used else "Unreferenced"
+                        details = f"{state} in {owner_name(owner)}"
+                        self.add(ea, EMBEDDED, cursor - ea, f"{kind}  ·  {details}" if kind else details)
+                    elif not used:
+                        self.add(ea, DATA, cursor - ea, kind)
+            if cursor < stop:
+                yield from self.gap(cursor, stop)
+        yield from self.find_unreachable()
+        self.rows.sort(key=lambda row: row.ea)
 
 
 def export_csv(path, rows):
@@ -273,8 +424,9 @@ def create_panel(parent):
             key = palette.cacheKey()
             if self.palette_key != key:
                 dark = palette.base().color().lightness() < 128
-                colors = ("#80BDFF", "#68D9AE", "#FFB873") if dark else (
-                    "#165A9E", "#096848", "#974400")
+                colors = ("#80BDFF", "#68D9AE", "#FFB873", "#FF959D", "#D1ABFF", "#77D6E4",
+                          "#F6D365") if dark else (
+                    "#165A9E", "#096848", "#974400", "#B32638", "#763BA3", "#006779", "#806200")
                 self.colors = {}
                 for category, color in zip(KINDS, colors):
                     accent = G.QColor(color)
@@ -298,8 +450,8 @@ def create_panel(parent):
             if not index.isValid():
                 return
             row = self.rows[index.row()]
-            if role == Qt.ToolTipRole and index.column() == 4:
-                return row.name or None
+            if role == Qt.ToolTipRole and index.column() in (1, 4, 5):
+                return row[index.column()] or None
             if role == Qt.BackgroundRole:
                 return self.brushes(row.category)[1]
             if role == Qt.ForegroundRole and index.column() == 1:
@@ -327,6 +479,9 @@ def create_panel(parent):
             self.revision = None
             self.hooks = [DatabaseHooks(), ReferenceHooks()]
             self.category = W.QComboBox(self)
+            self.category.setSizeAdjustPolicy(W.QComboBox.AdjustToContents)
+            metrics = self.category.fontMetrics()
+            self.category.setMinimumWidth(metrics.horizontalAdvance(BOUNDARY + " (9999)") + 36)
             self.category.addItems(["All categories", *KINDS])
             self.segment = W.QComboBox(self)
             self.segment.addItem("All segments")
@@ -354,6 +509,7 @@ def create_panel(parent):
             self.table.horizontalHeader().setStretchLastSection(True)
             self.table.setAlternatingRowColors(False)
             self.table.horizontalHeader().moveSection(4, 1)
+            self.table.setColumnWidth(1, self.table.fontMetrics().horizontalAdvance(BOUNDARY) + 22)
             self.table.setColumnWidth(4, 220)
             self.table.setSortingEnabled(True)
             self.table.sortByColumn(0, Qt.AscendingOrder)
@@ -399,7 +555,7 @@ def create_panel(parent):
             if not index.isValid():
                 return
             row = self.model.rows[index.row()]
-            if row.category != DATA:
+            if row.category not in (DATA, EMBEDDED) or not data_head(row.ea):
                 return
             self.table.selectRow(index.row())
             ea = row.ea
