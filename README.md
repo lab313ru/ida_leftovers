@@ -82,7 +82,7 @@ Right-click a data row in Leftovers, or right-click a defined data item in the d
 | --- | --- |
 | **Connect to next item** | Counts one incoming link to the immediately adjacent data item. The target drops out of the unreferenced data list. Embedded items stay visible with their updated reference status. |
 | **Connect to previous item** | Makes the immediately adjacent previous data item link to this one, replacing its outgoing mark. This item then counts as referenced. |
-| **Mark as stopper** | Records the current item as a terminator and replaces its outgoing manual link, if any. Incoming links remain intact. |
+| **Mark as stopper** | Replaces outgoing links with stoppers on all existing items of the same structure type across segments. For plain data, only the current item changes. |
 | **Clear mark** | Removes the current item's outgoing link or stopper. |
 
 Each link covers **one step**. Leftovers never infers a terminator from a value such as `C0` or `FFFF`. To mark a terminator inside an array separately, first define it as its own data item in IDA. Links cannot cross code, gaps, alignment, or segment boundaries.
@@ -108,7 +108,7 @@ In IDA's disassembly, right-click each command in order and choose the indicated
 | `C00470` | `vm_opcode_1f_wait_status` | Connect to next item → `C00475` |
 | `C00475` | `vm_opcode_00_end` | Mark as stopper |
 
-Open **Marks…** to verify the three links and the stopper.
+Choosing **Mark as stopper** at `C00475` marks every existing `vm_opcode_00_end` item, even at a segment boundary. Run the action again after defining more instances. Open **Marks…** and filter by structure type to review them or edit individual exceptions.
 
 ![Clock Tower marks showing three consecutive links from C00466 through C00475 and a stopper at C00475](docs/images/clock-tower-marks.png)
 

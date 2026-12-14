@@ -319,12 +319,16 @@ def check():
                 # A mark edit must be reversible with IDA's own undo (Ctrl+Z).
                 ui.activate_widget(ui.find_widget("IDA View-A"), True)
                 ui.jumpto(0x1084)
-                assert mark_value(0x1084) == 6
+                # Include the last item of the first segment and the broken link.
+                commands = (9, 0x1084, 0x1087, 0x108A, 0x108E)
+                assert mark_value(9) is None
                 ui.process_ui_action("leftovers:stop")
-                assert mark_value(0x1084) == 7
+                assert all(mark_value(ea) == 7 for ea in commands)
+                assert mark_value(0x1081) == 6
                 assert ida_undo.get_undo_action_label() == "Mark as stopper"
                 assert ida_undo.perform_undo()
-                assert mark_value(0x1084) == 6
+                assert mark_value(9) is None
+                assert all(mark_value(ea) == 6 for ea in commands[1:])
             elif phase == 22:
                 full = rows_of(widget, details=True)
                 by_addr = {r[0]: r for r in full}

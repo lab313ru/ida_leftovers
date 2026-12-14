@@ -136,19 +136,22 @@ def struct_items(kind):
             yield ea
 
 
-def link_targets(ea):
-    """The item plus every other item of its structure type that a forward
-    link covers. A link needs an adjacent data successor and never replaces
-    an explicit stopper."""
+def mark_targets(ea, action):
+    """Expand a link or stopper across existing instances of its source type."""
     items = [ea]
+    if action not in (LINK, STOP):
+        return items
     kind = struct_type(ea)
     if not kind:
         return items
     marks = read_marks()
+    if action == STOP and active_mark(ea, marks.get(ea)) == STOP:
+        items.clear()
     for candidate in struct_items(kind):
-        if (candidate != ea
-                and active_mark(candidate, marks.get(candidate)) in (None, LINK)
-                and successor(candidate) is not None):
+        if candidate == ea or active_mark(candidate, marks.get(candidate)) == STOP:
+            continue
+        # A terminator can be the last item in a segment or precede code.
+        if action == STOP or successor(candidate) is not None:
             items.append(candidate)
     return items
 
@@ -173,13 +176,20 @@ def edit_mark(ea, action, refresh):
             ui.warning("Cannot apply this mark. Connections require adjacent data items in one segment.")
             return
         action = LINK
-    items = link_targets(source) if action == LINK else [source]
+    items = mark_targets(source, action)
+    if not items:
+        ui.msg(f"Leftovers  All {struct_type(source)} items are already stoppers\n")
+        return
     # Record an undo point first so Ctrl+Z rolls the whole edit back.
     ida_undo.create_undo_point(TITLE, label)
     for item in items:
         if not set_mark(item, action):
             ui.warning("Cannot apply this mark. Connections require adjacent data items in one segment.")
             return
+    if action == STOP and len(items) > 1:
+        ui.msg(f"Leftovers  Marked {len(items):,} instances of {struct_type(source)} as stoppers\n")
+        refresh()
+        return
     marks = read_marks()
     ui.msg("\n".join(
         f"Leftovers  {item:08X}  {mark_label(item, marks.get(item)) or 'Mark cleared'}"
@@ -195,7 +205,8 @@ def available_actions(ea, marks):
         previous = predecessor(ea)
         if previous is not None and active_mark(previous, marks.get(previous)) != LINK:
             yield PREV
-        if current != STOP:
+        # A local stopper may predate type-wide marking or newly defined items.
+        if current != STOP or struct_type(ea):
             yield STOP
     if marks.get(ea):
         yield CLEAR
@@ -651,6 +662,8 @@ def create_panel(parent):
                     label += f"  →  {successor(ea):08X}"
                 elif key == PREV:
                     label += f"  ←  {predecessor(ea):08X}"
+                elif key == STOP and struct_type(ea):
+                    label += f"  (all {struct_type(ea)} items)"
                 action = menu.addAction(label)
                 action.triggered.connect(lambda checked=False, k=key: edit_mark(ea, k, self.restart))
             if not menu.isEmpty():
