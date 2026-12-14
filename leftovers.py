@@ -623,6 +623,13 @@ def create_panel(parent):
             bar(self.category, self.segment, self.search)
             bar(self.live, self.hide, self.hide_structs, None, marks_button, rescan, save)
             layout.addWidget(self.table, 1)
+            self.mark_buttons = {}
+            for key in (PREV, LINK, STOP, CLEAR):
+                button = W.QPushButton(ACTIONS[key], self)
+                button.setEnabled(False)
+                button.clicked.connect(lambda checked=False, k=key: self.apply_mark(k))
+                self.mark_buttons[key] = button
+            bar(*self.mark_buttons.values(), None)
             bar(self.stats, None, self.mark_count, self.status)
             self.timer = C.QTimer(self)
             self.timer.timeout.connect(self.tick)
@@ -637,6 +644,8 @@ def create_panel(parent):
             marks_button.clicked.connect(self.show_marks)
             self.table.setContextMenuPolicy(Qt.CustomContextMenu)
             self.table.customContextMenuRequested.connect(self.mark_menu)
+            self.table.selectionModel().selectionChanged.connect(self.update_mark_buttons)
+            self.model.modelReset.connect(self.update_mark_buttons)
             self.live.toggled.connect(self.toggle)
             self.table.activated.connect(self.jump)
             rescan.clicked.connect(self.restart)
@@ -646,26 +655,60 @@ def create_panel(parent):
                 hook.hook()
             self.timer.start(1)
 
-        def mark_menu(self, pos):
-            index = self.table.indexAt(pos)
-            if not index.isValid():
-                return
-            row = self.model.rows[index.row()]
+        def mark_options(self):
+            selected = self.table.selectionModel().selectedRows()
+            if not selected:
+                return None, {}
+            row = self.model.rows[selected[0].row()]
             if row.category not in (DATA, EMBEDDED) or not data_head(row.ea):
-                return
-            self.table.selectRow(index.row())
+                return None, {}
             ea = row.ea
-            menu = W.QMenu(self)
-            for key in available_actions(ea, read_marks()):
+            # Only these two marks affect the menu, even in a large database.
+            previous = predecessor(ea)
+            marks = {}
+            if NN.netnode.exist(NODE):
+                node = NN.netnode(NODE)
+                for addr in (ea, previous):
+                    if addr is not None:
+                        marks[addr] = node.altval_ea(addr)
+            options = {}
+            for key in available_actions(ea, marks):
                 label = ACTIONS[key]
                 if key == LINK:
                     label += f"  →  {successor(ea):08X}"
                 elif key == PREV:
-                    label += f"  ←  {predecessor(ea):08X}"
+                    label += f"  ←  {previous:08X}"
                 elif key == STOP and struct_type(ea):
                     label += f"  (all {struct_type(ea)} items)"
+                options[key] = label
+            return ea, options
+
+        def update_mark_buttons(self):
+            ea, options = self.mark_options()
+            for key, button in self.mark_buttons.items():
+                button.setEnabled(key in options)
+                tip = options.get(key, "")
+                if tip and key in (LINK, PREV):
+                    kind = struct_type(predecessor(ea) if key == PREV else ea)
+                    if kind:
+                        tip += f"\nAlso links eligible {kind} items across segments."
+                button.setToolTip(tip)
+
+        def apply_mark(self, key, expected=None):
+            ea, options = self.mark_options()
+            if key in options and (expected is None or expected == ea):
+                edit_mark(ea, key, self.restart)
+
+        def mark_menu(self, pos):
+            index = self.table.indexAt(pos)
+            if not index.isValid():
+                return
+            self.table.selectRow(index.row())
+            ea, options = self.mark_options()
+            menu = W.QMenu(self)
+            for key, label in options.items():
                 action = menu.addAction(label)
-                action.triggered.connect(lambda checked=False, k=key: edit_mark(ea, k, self.restart))
+                action.triggered.connect(lambda checked=False, k=key: self.apply_mark(k, ea))
             if not menu.isEmpty():
                 menu.aboutToHide.connect(menu.deleteLater)
                 menu.popup(self.table.viewport().mapToGlobal(pos))
@@ -851,6 +894,7 @@ def create_panel(parent):
                 self.status.setText("Paused")
 
         def restart(self):
+            self.update_mark_buttons()
             self.hooks[0].dirty = True
             self.timer.start(1)
 

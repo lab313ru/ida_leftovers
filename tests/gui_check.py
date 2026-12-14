@@ -147,6 +147,28 @@ def check():
                 assert len(rows) == 4 and rows[-1] == ("00001080", "Data", "1")
                 assert widget.findChildren(QComboBox)[1].findText("EMPTY_RAM") >= 0
                 assert not ida_netnode.netnode.exist("$ ida_leftovers.manual.v1")
+                buttons = {b.text(): b for b in widget.findChildren(QPushButton)}
+                prev = buttons["Connect to previous item"]
+                link = buttons["Connect to next item"]
+                stop = buttons["Mark as stopper"]
+                clear = buttons["Clear mark"]
+                table.selectRow(0)
+                assert not any(b.isEnabled() for b in (prev, link, stop, clear))
+                table.selectRow(2)
+                assert prev.isEnabled() and "00000005" in prev.toolTip()
+                assert not link.isEnabled() and "TestCommand" in stop.toolTip()
+                prev.click()
+                assert mark_value(5) == 8 and not prev.isEnabled()
+                table.selectRow(1)
+                assert clear.isEnabled() and not link.isEnabled()
+                stop.click()
+                assert mark_value(5) == 9 and not stop.isEnabled()
+                link.click()
+                assert mark_value(5) == 8 and not link.isEnabled()
+                clear.click()
+                assert mark_value(5) is None and not clear.isEnabled()
+                table.clearSelection()
+                assert not any(b.isEnabled() for b in (prev, link, stop, clear))
                 table.customContextMenuRequested.emit(table.visualRect(model.index(1, 0)).center())
                 menu = QApplication.activePopupWidget()
                 assert isinstance(menu, QMenu)

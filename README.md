@@ -41,9 +41,9 @@ Leftovers skips alignment items, external segments, group segments, absolute-sym
 
 ### Reading gaps and control flow
 
-In the *Clock Tower* database, `C011EC` is a single undefined byte between functions. The next finding starts at `C01796` and runs through `C0179B` inclusive. These ranges can contain instructions, tables, graphics or padding. Leftovers leaves their interpretation to you.
+In this *Clock Tower* snapshot, the first two undefined ranges start at `C08DD3` and `C08DDD`. They contain 8 and 18 bytes respectively. These ranges can contain instructions, tables, graphics or padding. Leftovers leaves their interpretation to you.
 
-![Undefined bytes in Clock Tower showing 6B at C011EC and a six-byte range at C01796](docs/images/clock-tower-undefined.png)
+![Undefined bytes in Clock Tower showing the first two gaps at C08DD3 and C08DDD](docs/images/clock-tower-undefined.png)
 
 Inside a function, the same kind of gap appears under **Embedded data**. The scan respects individual function chunks, including shared tails. Bytes between disjoint chunks are outside the function.
 
@@ -53,15 +53,17 @@ The reachability check starts at function entries, IDA entry points, known offse
 
 Indirect control transfers can escape this analysis. For example, a 65C816 game can push a return address before transferring control via `RTS` or `RTL`. If Leftovers finds a nearby `PEA` with the expected return value, it labels the finding **Possible stacked return** for review.
 
+For this screenshot, we removed four offset references from a disposable copy of the database to show how Leftovers handles missing return paths. With those references in place, all four ranges disappear from the list.
+
 ![Four Clock Tower ranges with no known flow path, all flagged as possible stacked returns](docs/images/clock-tower-unreachable.png)
 
 In *Clock Tower*, the range `C01B0E–C01B1D` lies inside `sub_C01AEA`. IDA shows no incoming flow to `C01B0E`, but `PEA.W $1B0D` at `C01B07` pushes the address one byte before it. A later `RTS` could resume execution at `C01B0E`.
 
 ### Suspicious function boundaries
 
-Select **Suspicious function boundaries** to look for places where IDA may have split a routine. In *Clock Tower*, the last instruction of `sub_C01AAA` at `C01AAE` can fall through to `C01AB0` or branch to `C01AC2`. Both paths enter the same neighboring function. The branch into its body explains why the ordinary **Function** check misses it.
+Select **Suspicious function boundaries** to look for places where IDA may have split a routine. In *Clock Tower*, the last instruction of `sub_C128BF` at `C128CE` can fall through to `C128D0` or branch to `C128D6`. Both paths enter the same neighboring function. The branch into its body explains why the ordinary **Function** check misses it.
 
-![Three suspicious function boundaries in Clock Tower with the preceding instruction and branch targets](docs/images/clock-tower-boundaries.png)
+![Four suspicious function boundaries in Clock Tower with the preceding instruction and branch targets](docs/images/clock-tower-boundaries.png)
 
 Fall-through can be intentional. Check for indirect callers before changing a boundary. Leftovers never merges functions.
 
@@ -76,7 +78,11 @@ Fall-through can be intentional. Check for indirect callers before changing a bo
 
 Some games read a sequence by advancing a pointer. IDA may show a reference only to the first item. You can record each additional step in Leftovers.
 
-Right-click a data row in Leftovers, or right-click a defined data item in the disassembly and open the **Leftovers** submenu. Use the disassembly when the source already has a reference and is absent from the list.
+Select a defined data item in the results and use the buttons below the table. Hover over a link button to see the adjacent address and whether the edit affects other structures. Unavailable actions are disabled.
+
+![Clock Tower with C0046B selected and the four marking buttons below the results](docs/images/clock-tower-buttons.png)
+
+The same actions are available by right-clicking a row. If the item is absent from the results, right-click it in the disassembly and open the **Leftovers** submenu.
 
 | Action | Effect |
 | --- | --- |
@@ -89,13 +95,13 @@ Each link covers **one step**. Leftovers never infers a terminator from a value 
 
 **Both link actions in the results list and disassembly can affect multiple items.** When the source is a structure, Leftovers links every instance of that type with an adjacent data successor across all segments. It preserves stoppers on other instances. Plain data items link one step only. Use [Marks…](#managing-marks) to change individual exceptions.
 
-With **Connect to previous item**, the previous item is the source. In the demo, right-clicking `C0046B` links `C00466` to it. Leftovers records 98 links for instances of the structure at `C00466`. Only one match disappears from the filtered list.
+With **Connect to previous item**, the previous item is the source. In the demo, selecting `C0046B` and clicking **Connect to previous item** links `C00466` to it. Leftovers records 98 links for instances of the structure at `C00466`. Only one match disappears from the filtered list.
 
 If the item after a recorded link stops being data — for example IDA decodes it as code, or it becomes an alignment item — the link no longer applies. The row's **Details** and the **Marks…** dialog then show a warning, such as `Link points at code at 00001091`, instead of the connection. If the linked item itself was redefined, its mark shows as `Inactive mark`. Clear or re-record the mark once the layout is back to data.
 
 ### Clock Tower script example
 
-In this *Clock Tower* database, a script in `BANKC0` starts at `C00466`. IDA already has references to that address, so it doesn't appear in Leftovers. Search for `C004` with **Hide structures** unchecked. The first three results are the next three commands in the script. The still images below predate type-wide linking and show only the local marks.
+In this *Clock Tower* database, a script in `BANKC0` starts at `C00466`. IDA already has references to that address, so it doesn't appear in Leftovers. Search for `C004` with **Hide structures** unchecked. The first three results are the next three commands in the script. The walkthrough starts with no manual marks on a disposable copy. The four actions below create 1,753 marks across the database because they apply to matching structure types.
 
 ![Before linking, the C004 search shows 14 findings, starting with set_state, wait_status, and end](docs/images/clock-tower-before.png)
 
@@ -114,7 +120,7 @@ Choosing **Mark as stopper** at `C00475` marks every existing `vm_opcode_00_end`
 
 The same search now shows **11 findings instead of 14**. The three links account for the three commands that disappeared. The stopper records where the script ends. The next finding, `C0047B`, is still visible.
 
-![After linking, the C004 search shows 11 findings starting at C0047B and four saved marks](docs/images/clock-tower-after.png)
+![After linking, the C004 search shows 11 findings starting at C0047B and 1,753 saved marks](docs/images/clock-tower-after.png)
 
 ### Managing marks
 
@@ -122,7 +128,7 @@ Open **Marks…** to review saved marks, including those absent from the results
 
 To clear links for one type while keeping its stoppers, choose the type, filter to **Links**, click **Select all shown**, check the selected count, then choose **Clear selected**. You can also right-click a structure row to select its type within the current status filter.
 
-![Clock Tower Marks dialog with 98 vm_opcode_18_call links selected out of 125 saved marks](docs/images/clock-tower-manage.png)
+![Clock Tower Marks dialog with 98 vm_opcode_18_call links selected out of 1,753 saved marks](docs/images/clock-tower-manage.png)
 
 In this dialog, **Connect to next item**, **Mark as stopper**, and **Clear selected** change only the selected rows. Select one row to use **Connect to previous item**. This changes the adjacent predecessor's outgoing mark, even if it was a stopper. The right-click menu shows its address.
 
