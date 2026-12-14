@@ -19,6 +19,7 @@ import ida_netnode as NN
 import ida_segment as S
 import ida_typeinf
 import ida_ua
+import ida_undo
 import ida_xref
 import idautils
 
@@ -30,8 +31,9 @@ KINDS = (FUNCTION, DATA, LOOSE, UNREACHABLE, EMBEDDED, UNDEFINED, BOUNDARY)
 HEADERS = ("Address", "Category", "Segment", "Size", "Name", "Details")
 SKIP = (S.SEG_XTRN, S.SEG_GRP, S.SEG_ABSSYM)
 NODE = "$ ida_leftovers.manual.v1"
-LINK, STOP, CLEAR = "next", "stop", "clear"
-ACTIONS = {LINK: "Connect to next item", STOP: "Mark as stopper", CLEAR: "Clear mark"}
+LINK, STOP, CLEAR, PREV = "next", "stop", "clear", "prev"
+ACTIONS = {LINK: "Connect to next item", PREV: "Connect to previous item",
+           STOP: "Mark as stopper", CLEAR: "Clear mark"}
 
 
 def data_head(ea):
@@ -51,6 +53,27 @@ def successor(ea):
     return None
 
 
+def predecessor(ea):
+    if not data_head(ea):
+        return None
+    seg = S.getseg(ea)
+    if seg is None:
+        return None
+    head = B.prev_head(ea, seg.start_ea)
+    if head != api.BADADDR and B.get_item_end(head) == ea and data_head(head):
+        return head
+    return None
+
+
+def struct_type(ea):
+    if not B.is_struct(B.get_flags(ea)):
+        return ""
+    tid = ida_nalt.get_strid(ea)
+    if tid == api.BADADDR:
+        return ""
+    return ida_typeinf.get_tid_name(tid) or ""
+
+
 def read_marks():
     """Only explicit edits create the node. Index by IDA's mapped node number."""
     result = {}
@@ -63,15 +86,34 @@ def read_marks():
     return result
 
 
-def active_mark(ea, value):
+def mark_state(ea, value):
+    """Classify a stored mark: LINK or STOP when it applies, 'stale' when the
+    item itself no longer matches the stored size, 'broken' when a recorded
+    link no longer reaches an adjacent data item. None when there is no mark."""
     # Store the source size so a redefinition cannot silently redirect a link.
-    if not value or not data_head(ea) or B.get_item_end(ea) - ea != value >> 1:
+    if not value:
         return None
+    if not data_head(ea) or B.get_item_end(ea) - ea != value >> 1:
+        return "stale"
     if value & 1:
         return STOP
-    if successor(ea) is not None:
-        return LINK
-    return None
+    return LINK if successor(ea) is not None else "broken"
+
+
+def active_mark(ea, value):
+    state = mark_state(ea, value)
+    return state if state in (LINK, STOP) else None
+
+
+def broken_link(ea):
+    """Why a recorded link at ea no longer reaches an adjacent data item."""
+    end = B.get_item_end(ea)
+    seg = S.getseg(ea)
+    if seg and end < seg.end_ea and not B.is_unknown(B.get_flags(end)):
+        if B.is_code(B.get_flags(end)):
+            return f"Link points at code at {end:08X}"
+        return f"Link points at a non-data item at {end:08X}"
+    return "Link has no data item after it"
 
 
 def set_mark(ea, action):
@@ -87,32 +129,75 @@ def set_mark(ea, action):
     return NN.netnode(NODE, 0, True).altset_ea(ea, value)
 
 
+def struct_items(kind):
+    """Yield every data head whose structure type has the given name."""
+    for ea in idautils.Heads():
+        if B.is_struct(B.get_flags(ea)) and struct_type(ea) == kind:
+            yield ea
+
+
+def link_targets(ea):
+    """The item plus every other item of its structure type that a forward
+    link covers. A link needs an adjacent data successor and never replaces
+    an explicit stopper."""
+    items = [ea]
+    kind = struct_type(ea)
+    if not kind:
+        return items
+    marks = read_marks()
+    for candidate in struct_items(kind):
+        if (candidate != ea
+                and active_mark(candidate, marks.get(candidate)) in (None, LINK)
+                and successor(candidate) is not None):
+            items.append(candidate)
+    return items
+
+
 def mark_label(ea, value):
-    action = active_mark(ea, value)
-    if action == STOP:
+    state = mark_state(ea, value)
+    if state == STOP:
         return "Stopper"
-    if action == LINK:
+    if state == LINK:
         return f"Connected to {successor(ea):08X}"
-    return "Inactive mark" if value else ""
+    if state == "broken":
+        return broken_link(ea)
+    return "Inactive mark" if state == "stale" else ""
 
 
 def edit_mark(ea, action, refresh):
-    if set_mark(ea, action):
-        label = mark_label(ea, read_marks().get(ea)) or "Mark cleared"
-        ui.msg(f"Leftovers  {ea:08X}  {label}\n")
-        refresh()
-    else:
-        ui.warning("Cannot apply this mark. Connections require adjacent data items in one segment.")
+    label = ACTIONS[action]
+    source = ea
+    if action == PREV:
+        source = predecessor(ea)
+        if source is None:
+            ui.warning("Cannot apply this mark. Connections require adjacent data items in one segment.")
+            return
+        action = LINK
+    items = link_targets(source) if action == LINK else [source]
+    # Record an undo point first so Ctrl+Z rolls the whole edit back.
+    ida_undo.create_undo_point(TITLE, label)
+    for item in items:
+        if not set_mark(item, action):
+            ui.warning("Cannot apply this mark. Connections require adjacent data items in one segment.")
+            return
+    marks = read_marks()
+    ui.msg("\n".join(
+        f"Leftovers  {item:08X}  {mark_label(item, marks.get(item)) or 'Mark cleared'}"
+        for item in items) + "\n")
+    refresh()
 
 
-def available_actions(ea, value):
+def available_actions(ea, marks):
     if data_head(ea):
-        current = active_mark(ea, value)
+        current = active_mark(ea, marks.get(ea))
         if current != LINK and successor(ea) is not None:
             yield LINK
+        previous = predecessor(ea)
+        if previous is not None and active_mark(previous, marks.get(previous)) != LINK:
+            yield PREV
         if current != STOP:
             yield STOP
-    if value:
+    if marks.get(ea):
         yield CLEAR
 
 
@@ -560,10 +645,12 @@ def create_panel(parent):
             self.table.selectRow(index.row())
             ea = row.ea
             menu = W.QMenu(self)
-            for key in available_actions(ea, read_marks().get(ea)):
+            for key in available_actions(ea, read_marks()):
                 label = ACTIONS[key]
                 if key == LINK:
                     label += f"  →  {successor(ea):08X}"
+                elif key == PREV:
+                    label += f"  ←  {predecessor(ea):08X}"
                 action = menu.addAction(label)
                 action.triggered.connect(lambda checked=False, k=key: edit_mark(ea, k, self.restart))
             if not menu.isEmpty():
@@ -575,48 +662,156 @@ def create_panel(parent):
         def show_marks(self):
             dialog = W.QDialog(self)
             dialog.setWindowTitle("Leftovers marks")
-            dialog.resize(600, 360)
+            dialog.resize(870, 440)
             layout = W.QVBoxLayout(dialog)
-            layout.addWidget(W.QLabel("Double-click an address to jump. Clearing a mark leaves IDA xrefs intact."))
-            table = W.QTableWidget(0, 3)
-            table.setHorizontalHeaderLabels(["Address", "Name", "Mark"])
+            filters = W.QHBoxLayout()
+            layout.addLayout(filters)
+            types = W.QComboBox()
+            states = W.QComboBox()
+            states.addItem("All marks")
+            for key, label in ((LINK, "Links"), (STOP, "Stoppers"),
+                               ("broken", "Broken links"), ("stale", "Inactive marks")):
+                states.addItem(label, key)
+            select = W.QPushButton("Select all shown")
+            filters.addWidget(types, 1)
+            filters.addWidget(states)
+            filters.addWidget(select)
+            table = W.QTableWidget(0, 4)
+            table.setHorizontalHeaderLabels(["Address", "Name", "Mark", "Structure type"])
             table.setEditTriggers(W.QAbstractItemView.NoEditTriggers)
             table.setSelectionBehavior(W.QAbstractItemView.SelectRows)
+            table.setSelectionMode(W.QAbstractItemView.ExtendedSelection)
             table.verticalHeader().hide()
-            table.setColumnWidth(1, 200)
+            table.setColumnWidth(1, 150)
+            table.setColumnWidth(2, 275)
+            table.horizontalHeader().moveSection(3, 2)
+            table.setColumnWidth(3, 225)
             table.horizontalHeader().setStretchLastSection(True)
+            table.setSortingEnabled(True)
+            table.sortByColumn(0, Qt.AscendingOrder)
             layout.addWidget(table)
+            summary = W.QLabel()
+            layout.addWidget(summary)
             buttons = W.QDialogButtonBox(W.QDialogButtonBox.Close)
-            clear = buttons.addButton("Clear selected", W.QDialogButtonBox.ActionRole)
+            edits = {}
+            for key in (PREV, LINK, STOP, CLEAR):
+                label = "Clear selected" if key == CLEAR else ACTIONS[key]
+                button = buttons.addButton(label, W.QDialogButtonBox.ActionRole)
+                button.clicked.connect(lambda checked=False, k=key: apply_edit(k))
+                edits[key] = button
             layout.addWidget(buttons)
+            marks = {}
+            kinds = {}
+
+            def address(row):
+                return table.item(row, 0).data(Qt.UserRole)
+
+            def selected():
+                return [address(i.row()) for i in table.selectionModel().selectedRows()]
+
+            def update_buttons():
+                rows = selected()
+                summary.setText(f"{len(rows):,} selected  ·  {table.rowCount():,} of "
+                                f"{len(marks):,} shown  ·  Double-click a row to jump")
+                select.setEnabled(table.rowCount() > 0)
+                edits[CLEAR].setEnabled(bool(rows))
+                for key, valid in ((LINK, successor), (STOP, data_head)):
+                    edits[key].setEnabled(bool(rows) and all(
+                        valid(ea) for ea in rows) and any(
+                        active_mark(ea, marks[ea]) != key for ea in rows))
+                prev = predecessor(rows[0]) if len(rows) == 1 else None
+                edits[PREV].setEnabled(prev is not None and active_mark(prev, marks.get(prev)) != LINK)
+                edits[PREV].setToolTip("" if prev is None else f"Replace the mark at {prev:08X}")
+
+            def filter_rows():
+                kind, state = types.currentData(), states.currentData()
+                with C.QSignalBlocker(table):
+                    table.setSortingEnabled(False)
+                    table.setRowCount(0)
+                    for ea, value in sorted(marks.items()):
+                        if kind is not None and kinds[ea] != kind:
+                            continue
+                        if state and mark_state(ea, value) != state:
+                            continue
+                        row = table.rowCount()
+                        table.insertRow(row)
+                        name = ida_name.get_ea_name(ea, ida_name.GN_LOCAL) or ""
+                        for col, text in enumerate((f"{ea:08X}", name, mark_label(ea, value), kinds[ea])):
+                            cell = W.QTableWidgetItem(text)
+                            if col == 0:
+                                cell.setData(Qt.UserRole, ea)
+                            table.setItem(row, col, cell)
+                    table.setSortingEnabled(True)
+                update_buttons()
 
             def populate():
-                marks = read_marks()
-                table.setRowCount(0)
-                table.setRowCount(len(marks))
-                for i, (ea, value) in enumerate(sorted(marks.items())):
-                    name = ida_name.get_ea_name(ea, ida_name.GN_LOCAL) or ""
-                    for j, text in enumerate((f"{ea:08X}", name, mark_label(ea, value))):
-                        table.setItem(i, j, W.QTableWidgetItem(text))
-                clear.setEnabled(bool(marks))
+                marks.clear()
+                marks.update(read_marks())
+                kinds.clear()
+                kinds.update((ea, struct_type(ea) if data_head(ea) else "") for ea in marks)
+                kind = types.currentData()
+                with C.QSignalBlocker(types):
+                    types.clear()
+                    types.addItem("All structure types")
+                    for name in sorted(set(kinds.values())):
+                        types.addItem(name or "No structure type", name)
+                    if kind is not None:
+                        types.setCurrentIndex(max(0, types.findData(kind)))
+                filter_rows()
 
-            def remove():
-                for index in table.selectionModel().selectedRows():
-                    ea = int(table.item(index.row(), 0).text(), 16)
-                    if not set_mark(ea, CLEAR):
-                        ui.warning(f"Could not clear mark at {ea:X}")
+            def apply_edit(key):
+                items = selected()
+                if not items or not edits[key].isEnabled():
+                    return
+                # Only change the selected sources. PREV explicitly edits the neighbor.
+                action = key
+                if key == PREV:
+                    items = [predecessor(items[0])]
+                    action = LINK
+                ida_undo.create_undo_point(TITLE, ACTIONS[key])
+                for ea in items:
+                    if not set_mark(ea, action):
+                        ui.warning(f"Could not update mark at {ea:X}")
                         break
                 populate()
                 self.restart()
 
+            def menu_at(pos):
+                index = table.indexAt(pos)
+                if not index.isValid():
+                    return
+                if not table.selectionModel().isSelected(index):
+                    table.selectRow(index.row())
+                menu = W.QMenu(table)
+                kind = kinds[address(index.row())]
+                if kind:
+                    def select_type():
+                        types.setCurrentIndex(types.findData(kind))
+                        table.selectAll()
+                    menu.addAction(f"Select {kind} in current filter", select_type)
+                    menu.addSeparator()
+                for key, button in edits.items():
+                    if button.isEnabled():
+                        label = button.text()
+                        if key == PREV:
+                            label += f"  ←  {predecessor(address(index.row())):08X}"
+                        menu.addAction(label, button.click)
+                menu.aboutToHide.connect(menu.deleteLater)
+                menu.popup(table.viewport().mapToGlobal(pos))
+
             def jump(row, column):
-                ea = int(table.item(row, 0).text(), 16)
+                ea = address(row)
                 dialog.accept()
                 ui.jumpto(ea)
 
+            table.setContextMenuPolicy(Qt.CustomContextMenu)
+            table.customContextMenuRequested.connect(menu_at)
+            table.itemSelectionChanged.connect(update_buttons)
             table.cellDoubleClicked.connect(jump)
+            types.currentIndexChanged.connect(filter_rows)
+            states.currentIndexChanged.connect(filter_rows)
+            select.clicked.connect(table.selectAll)
             buttons.rejected.connect(dialog.reject)
-            clear.clicked.connect(remove)
             populate()
             dialog.exec()
             dialog.deleteLater()
@@ -770,8 +965,7 @@ class MarkPopup(ui.UI_Hooks):
         if ui.get_widget_type(widget) != ui.BWN_DISASM:
             return
         ea = B.get_item_head(ctx.cur_ea if ctx else ui.get_screen_ea())
-        value = NN.netnode(NODE).altval_ea(ea) if NN.netnode.exist(NODE) else 0
-        for key in available_actions(ea, value):
+        for key in available_actions(ea, read_marks()):
             ui.attach_action_to_popup(widget, popup, "leftovers:" + key, "Leftovers/")
 
 
@@ -791,7 +985,10 @@ class LeftoversPlugin(api.plugin_t):
             return api.PLUGIN_SKIP
         for key, label in ACTIONS.items():
             name = "leftovers:" + key
-            if ui.register_action(ui.action_desc_t(name, label, MarkHandler(self, key))):
+            # Mark edits record their own undo point, so the action must not
+            # add a second one.
+            if ui.register_action(ui.action_desc_t(name, label, MarkHandler(self, key),
+                                                   flags=ui.ADF_NO_UNDO)):
                 self.actions.append(name)
         self.popup = MarkPopup()
         self.popup.hook()

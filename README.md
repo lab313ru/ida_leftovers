@@ -2,9 +2,9 @@
 
 Leftovers is an IDAPython plugin for **IDA Pro 9.5+** that finds unreferenced functions and data, orphaned instructions, gaps in disassembly, and code with no known execution path. It also lets you record how a game reads consecutive data items, such as animation frames or script commands, without adding native IDA cross-references.
 
-![Leftovers showing loose code, functions, and data in bank C1 of Clock Tower for the SNES](docs/images/clock-tower-overview.png)
+![Leftovers filters suspicious function boundaries, searches for C004, and links C0046B from the previous command in Clock Tower](docs/images/leftovers-demo.gif)
 
-*Clock Tower (SNES, Japanese release) in IDA Pro 9.5. The [manual links example](#clock-tower-script-example) uses the same database.*
+*Clock Tower (SNES, Japanese release) in IDA Pro 9.5. [Static overview](docs/images/clock-tower-overview.png) · [Manual links walkthrough](#clock-tower-script-example)*
 
 ## Installation
 
@@ -81,14 +81,21 @@ Right-click a data row in Leftovers, or right-click a defined data item in the d
 | Action | Effect |
 | --- | --- |
 | **Connect to next item** | Counts one incoming link to the immediately adjacent data item. The target drops out of the unreferenced data list. Embedded items stay visible with their updated reference status. |
+| **Connect to previous item** | Makes the immediately adjacent previous data item link to this one, replacing its outgoing mark. This item then counts as referenced. |
 | **Mark as stopper** | Records the current item as a terminator and replaces its outgoing manual link, if any. Incoming links remain intact. |
 | **Clear mark** | Removes the current item's outgoing link or stopper. |
 
 Each link covers **one step**. Leftovers never infers a terminator from a value such as `C0` or `FFFF`. To mark a terminator inside an array separately, first define it as its own data item in IDA. Links cannot cross code, gaps, alignment, or segment boundaries.
 
+**Both link actions in the results list and disassembly can affect multiple items.** When the source is a structure, Leftovers links every instance of that type with an adjacent data successor across all segments. It preserves stoppers on other instances. Plain data items link one step only. Use [Marks…](#managing-marks) to change individual exceptions.
+
+With **Connect to previous item**, the previous item is the source. In the demo, right-clicking `C0046B` links `C00466` to it. Leftovers records 98 links for instances of the structure at `C00466`. Only one match disappears from the filtered list.
+
+If the item after a recorded link stops being data — for example IDA decodes it as code, or it becomes an alignment item — the link no longer applies. The row's **Details** and the **Marks…** dialog then show a warning, such as `Link points at code at 00001091`, instead of the connection. If the linked item itself was redefined, its mark shows as `Inactive mark`. Clear or re-record the mark once the layout is back to data.
+
 ### Clock Tower script example
 
-In this *Clock Tower* database, a script in `BANKC0` starts at `C00466`. IDA already has references to that address, so it doesn't appear in Leftovers. Search for `C004` with **Hide structures** unchecked. The first three results are the next three commands in the script.
+In this *Clock Tower* database, a script in `BANKC0` starts at `C00466`. IDA already has references to that address, so it doesn't appear in Leftovers. Search for `C004` with **Hide structures** unchecked. The first three results are the next three commands in the script. The still images below predate type-wide linking and show only the local marks.
 
 ![Before linking, the C004 search shows 14 findings, starting with set_state, wait_status, and end](docs/images/clock-tower-before.png)
 
@@ -111,7 +118,17 @@ The same search now shows **11 findings instead of 14**. The three links account
 
 ### Managing marks
 
-Open **Marks…** to review all marks, including those absent from the results. Double-click a mark to jump to it, or select rows and choose **Clear selected**. Changing the source item's size deactivates its mark. Restoring the original layout can reactivate it.
+Open **Marks…** to review saved marks, including those absent from the results. Double-click a row to jump to its address. Filter by the source item's current structure type and by status. **No structure type** includes plain data and marks whose source is no longer data.
+
+To clear links for one type while keeping its stoppers, choose the type, filter to **Links**, click **Select all shown**, check the selected count, then choose **Clear selected**. You can also right-click a structure row to select its type within the current status filter.
+
+![Clock Tower Marks dialog with 98 vm_opcode_18_call links selected out of 125 saved marks](docs/images/clock-tower-manage.png)
+
+In this dialog, **Connect to next item**, **Mark as stopper**, and **Clear selected** change only the selected rows. Select one row to use **Connect to previous item**. This changes the adjacent predecessor's outgoing mark, even if it was a stopper. The right-click menu shows its address.
+
+Changing the source item's size deactivates its mark. Restoring the original layout can reactivate it.
+
+Mark edits work with IDA's normal undo: pressing Ctrl+Z or Ctrl+Y reverts or repeats them. A whole same-type resolution is one undo step, and the panel refreshes when the database changes.
 
 Scanning is read-only. Adding or clearing a mark updates the private netnode `$ ida_leftovers.manual.v1` in the current IDB. Save the database to keep your marks. ROM bytes and native IDA cross-references stay unchanged.
 

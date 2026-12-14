@@ -12,6 +12,7 @@ import ida_pro
 import ida_segment
 import ida_typeinf
 import ida_ua
+import ida_undo
 import ida_xref
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtGui import QPalette, QColor
@@ -35,6 +36,23 @@ def clear_marks():
     except Exception:
         traceback.print_exc()
         ida_pro.qexit(1)
+
+
+def mark_value(ea):
+    node = ida_netnode.netnode("$ ida_leftovers.manual.v1")
+    index = node.altfirst()
+    while index != ida_netnode.BADNODE:
+        if ida_nalt.node2ea(index) == ea:
+            return node.altval(index)
+        index = node.altnext(index)
+    return None
+
+
+def rows_of(widget, details=False):
+    model = widget.findChild(QTableView).model()
+    cols = (0, 1, 3, 5) if details else (0, 1, 3)
+    return [tuple(model.index(i, c).data() for c in cols)
+            for i in range(model.rowCount())]
 
 def check():
     global phase
@@ -185,10 +203,133 @@ def check():
                 assert model.index(0, 1).data() == "Suspicious function boundaries"
                 assert "branch to 1023" in model.index(0, 5).data()
                 assert ida_xref.add_dref(5, 0x1022, ida_xref.dr_O | ida_xref.XREF_USER)
+                # A byte item feeding a run of one structure type, plus one
+                # isolated member of the same type, for same-type resolution.
+                assert ida_bytes.create_byte(0x1081, 3)
+                assert ida_bytes.create_byte(0x108D, 1)
+                assert ida_bytes.create_byte(0x1091, 1)
+                tid = ida_typeinf.get_named_type_tid("TestCommand")
+                for address in (0x1084, 0x1087, 0x108A, 0x108E):
+                    assert ida_bytes.create_struct(address, 3, tid)
             elif phase == 16:
                 assert not rows
                 widget.findChildren(QComboBox)[0].setCurrentIndex(0)
                 assert model.rowCount() > 0
+                plain = [r[:3] for r in rows_of(widget)]
+                addresses = {r[0] for r in plain}
+                for address in ("00001081", "00001084", "00001087", "0000108A",
+                                "0000108D", "0000108E", "00001091"):
+                    assert address in addresses
+                idx = next(i for i, r in enumerate(plain) if r[0] == "00001084")
+                table.customContextMenuRequested.emit(
+                    table.visualRect(model.index(idx, 0)).center())
+                menu = QApplication.activePopupWidget()
+                labels = [a.text() for a in menu.actions()]
+                assert any(l.startswith("Connect to next item") for l in labels)
+                next(a for a in menu.actions()
+                     if a.text().startswith("Connect to next item")).trigger()
+                menu.close()
+            elif phase == 17:
+                full = rows_of(widget, details=True)
+                by_addr = {r[0]: r for r in full}
+                # Every TestCommand with a next item now links to it.
+                for address in ("00001087", "0000108A", "0000108D", "00001091"):
+                    assert address not in by_addr
+                assert "Connected to 00001087" in by_addr["00001084"][3]
+                assert "Connected to 00001091" in by_addr["0000108E"][3]
+                idx = next(i for i, r in enumerate(full) if r[0] == "00001084")
+                table.customContextMenuRequested.emit(
+                    table.visualRect(model.index(idx, 0)).center())
+                menu = QApplication.activePopupWidget()
+                labels = [a.text() for a in menu.actions()]
+                assert "Connect to previous item  ←  00001081" in labels
+                next(a for a in menu.actions()
+                     if a.text().startswith("Connect to previous item")).trigger()
+                menu.close()
+            elif phase == 18:
+                full = rows_of(widget, details=True)
+                by_addr = {r[0]: r for r in full}
+                # The byte item now links into the first structure of the run.
+                assert "00001084" not in by_addr
+                assert "Connected to 00001084" in by_addr["00001081"][3]
+
+                def check_marks():
+                    try:
+                        dialog = QApplication.activeModalWidget()
+                        marks = dialog.findChild(QTableWidget)
+                        assert marks.rowCount() == 5
+                        assert {marks.item(i, 0).text(): marks.item(i, 2).text()
+                                for i in range(marks.rowCount())} == {
+                            "00001081": "Connected to 00001084",
+                            "00001084": "Connected to 00001087",
+                            "00001087": "Connected to 0000108A",
+                            "0000108A": "Connected to 0000108D",
+                            "0000108E": "Connected to 00001091"}
+                        types, states = dialog.findChildren(QComboBox)
+                        def click(label):
+                            button = next(b for b in dialog.findChildren(QPushButton)
+                                          if b.text() == label)
+                            assert button.isEnabled(), label
+                            button.click()
+
+                        marks.sortItems(0, Qt.DescendingOrder)
+                        marks.customContextMenuRequested.emit(marks.visualItemRect(marks.item(0, 0)).center())
+                        menu = QApplication.activePopupWidget()
+                        assert "TestCommand" in menu.actions()[0].text()
+                        menu.actions()[0].trigger()
+                        menu.close()
+                        assert types.currentText() == "TestCommand"
+                        assert len(marks.selectionModel().selectedRows()) == 4
+                        click("Mark as stopper")
+                        assert mark_value(0x1081) == 6
+                        states.setCurrentText("Stoppers")
+                        assert marks.rowCount() == 4
+                        marks.selectRow(0)
+                        click("Connect to next item")
+                        assert mark_value(0x108E) == 6 and marks.rowCount() == 3
+                        marks.selectRow(0)
+                        click("Connect to previous item")
+                        assert mark_value(0x1087) == 6 and marks.rowCount() == 2
+                        click("Select all shown")
+                        click("Connect to next item")
+                        assert marks.rowCount() == 0
+                        states.setCurrentText("Links")
+                        assert marks.rowCount() == 4
+                        types.setCurrentText("No structure type")
+                        assert marks.rowCount() == 1
+                        assert marks.item(0, 0).text() == "00001081"
+                        dialog.accept()
+                    except Exception:
+                        traceback.print_exc()
+                        ida_pro.qexit(1)
+
+                QTimer.singleShot(100, check_marks)
+                next(b for b in widget.findChildren(QPushButton) if b.text() == "Marks…").click()
+            elif phase == 19:
+                # Redecode the last link target as code: the mark must warn, not refer.
+                assert ida_bytes.del_items(0x1091, 0, 1)
+                assert ida_bytes.put_byte(0x1091, 0xC9)
+                assert ida_ua.create_insn(0x1091) == 1
+            elif phase == 20:
+                full = rows_of(widget, details=True)
+                by_addr = {r[0]: r for r in full}
+                assert by_addr["0000108E"][1] == "Data"
+                assert "Link points at code at 00001091" in by_addr["0000108E"][3]
+            elif phase == 21:
+                # A mark edit must be reversible with IDA's own undo (Ctrl+Z).
+                ui.activate_widget(ui.find_widget("IDA View-A"), True)
+                ui.jumpto(0x1084)
+                assert mark_value(0x1084) == 6
+                ui.process_ui_action("leftovers:stop")
+                assert mark_value(0x1084) == 7
+                assert ida_undo.get_undo_action_label() == "Mark as stopper"
+                assert ida_undo.perform_undo()
+                assert mark_value(0x1084) == 6
+            elif phase == 22:
+                full = rows_of(widget, details=True)
+                by_addr = {r[0]: r for r in full}
+                assert "Connected to 00001084" in by_addr["00001081"][3]
+                assert "Link points at code at 00001091" in by_addr["0000108E"][3]
                 ui.close_widget(ui.find_widget("Leftovers"), 0)
                 print("LEFTOVERS GUI PASS")
                 QTimer.singleShot(500, lambda: ida_pro.qexit(0))
