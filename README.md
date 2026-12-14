@@ -1,50 +1,86 @@
 # Leftovers
 
-A single-file IDAPython plugin for IDA Pro 9.5+ with PySide6. Scanning is read-only. Explicit manual marks are saved in the current IDB.
+Leftovers is an IDAPython plugin for **IDA Pro 9.5+** that tracks unreferenced functions, unreferenced data, and code outside functions. It also lets you record how a game reads consecutive data items, such as animation frames or script commands, without adding native IDA cross-references.
 
-## Install
+![Leftovers showing loose code, functions, and data in bank C1 of Clock Tower for the SNES](docs/images/clock-tower-overview.png)
 
-1. In the IDAPython console run `import ida_diskio; print(ida_diskio.get_user_idadir())`.
-2. Create a `plugins` directory there if needed. Copy only `leftovers.py` into it. Avoid installing a DLL under the same name.
-3. Restart IDA, open a database and choose **Edit → Plugins → Leftovers** or press **Ctrl+Alt+L**.
+*Clock Tower (SNES, Japanese release) in IDA Pro 9.5. The [manual links example](#clock-tower-script-example) uses the same database.*
 
-The same Python file targets Windows, Linux and macOS with IDA's bundled PySide6. No SDK, compiler, standalone Qt installation or pip packages are needed. Tested on Windows x64 with IDA Professional 9.5.
+## Installation
 
-## Reviewing a ROM
+1. Download [leftovers.py](leftovers.py). It is the only file you need.
+2. Run the following in IDA's Python console to find your user plugins directory.
 
-| Category | What a row represents |
+   ```python
+   import os
+   import ida_diskio
+
+   print(os.path.join(ida_diskio.get_user_idadir(), "plugins"))
+   ```
+
+3. Create that directory if necessary and copy `leftovers.py` into it.
+4. Restart IDA, open a database, and choose **Edit → Plugins → Leftovers** or press **Ctrl+Alt+L**.
+
+The plugin uses IDA's bundled IDAPython and PySide6. It was tested on Windows x64 with IDA Pro 9.5. Linux and macOS are unverified.
+
+## What appears in the list
+
+| Category | When an item appears |
 | --- | --- |
-| Blue · Function | No incoming code or data xref from outside the function to any of its chunks. Internal branches and recursion do not count as external uses. Size includes tails. |
-| Green · Data | A defined data item with no incoming manual link or explicit xref anywhere inside it. A pointer to the middle of an array counts. Strings and uninitialized data are included. |
-| Orange · Loose code | A contiguous run of defined instructions outside all function chunks, regardless of xrefs. Runs stop at gaps and segment boundaries. |
+| 🔵 Function | No explicit code or data reference enters any function chunk from outside the function. Internal branches and recursive calls do not count. |
+| 🟢 Data | A defined item has no incoming explicit reference or manual link. A reference to any byte in an array or structure counts for the whole item. |
+| 🟠 Loose code | IDA has decoded instructions outside every function chunk. Adjacent instructions form one row until a gap, segment boundary, or named instruction starts a new row. |
 
-Colors adapt to the table palette. Each row has a faint tint and a colored category label. IDA's normal selection highlight takes precedence.
+**A finding is a lead, not proof that the game never uses the item.** Bank switching, computed jumps, and encoded pointers can hide real uses from IDA. Ordinary instruction fall-through does not count as an explicit reference.
 
-* Double-click a row or press Enter to jump. Click column headers to sort. Size is decimal in IDA address units, usually bytes.
-* **Name** appears beside the address and includes local, global and IDA-generated labels. Hover to read a long name. A named instruction starts a new loose-code row so its label stays visible.
-* Filter by category and segment, or search for a symbol, a hexadecimal address without the 0x prefix, or detail text. **Hide entries** excludes rows starting at a declared entry point or program start.
-* Defined structures can still lack incoming references. **Details** shows their structure type, even for unnamed instances. Search by type name or check **Hide structures** to exclude them from the table and CSV.
-* **Live** watches database and xref changes while the panel is open. It waits for autoanalysis and scans in short UI-thread slices. The previous complete results stay visible until the next scan finishes. Clear Live to pause. **Rescan** also works while paused.
-* **Export CSV** saves the currently displayed results in sort order. Save snapshots before and after a review session to compare progress.
-* Segments with no initialized bytes are excluded from scans and the segment filter, even if they contain uninitialized data definitions. Code-only banks and sparse segments with loaded bytes anywhere in the range remain eligible. A stored zero counts as data.
-* Unknown bytes, alignment items and external, group and absolute-symbol segments are skipped. The scanner relies on IDA's current definitions and references. Bank switching, computed jumps, interrupt vectors and encoded pointer tables can leave real uses invisible. Treat findings as review candidates.
+Leftovers skips unknown bytes, alignment items, external segments, group segments, absolute-symbol segments, and segments with no initialized bytes. In a partially initialized segment, defined but uninitialized items still qualify.
 
-## Manual data links
+## Reviewing results
 
-Open Leftovers once, then right-click a defined data item in the disassembly and open **Leftovers**. The same actions appear directly on data rows in the Leftovers table. Use the disassembly for items that already have references.
+- **Navigate** by double-clicking a row or pressing **Enter**. Click a column header to sort. Sizes are decimal IDA address units, usually bytes.
+- **Filter** by category or segment. Search by name, hexadecimal address without `0x`, or text in **Details**, including structure types. **Hide entries** and **Hide structures** narrow the list further.
+- **Live** waits for autoanalysis and refreshes the list after database changes. Turn it off to pause updates. **Rescan** works while paused.
+- **Export CSV** saves the visible rows in their current sort order.
+
+## Recording manual data links
+
+Some games read a sequence by advancing a pointer. IDA may show a reference only to the first item. You can record each additional step in Leftovers.
+
+Right-click a data row in Leftovers, or right-click a defined data item in the disassembly and open the **Leftovers** submenu. Use the disassembly when the source already has a reference and is absent from the list.
 
 | Action | Effect |
 | --- | --- |
-| Connect to next item | Count one internal reference to the data item starting exactly at the end of this item. Only the target drops out of the unreferenced data results. |
-| Mark as stopper | Record the current item as a terminator. This replaces any outgoing manual connection and preserves incoming references. |
-| Clear mark | Remove this item's outgoing link or stopper. IDA xrefs are unchanged. |
+| **Connect to next item** | Counts one incoming link to the immediately adjacent data item. The target drops out of the unreferenced data list. |
+| **Mark as stopper** | Records the current item as a terminator and replaces its outgoing manual link, if any. Incoming links remain intact. |
+| **Clear mark** | Removes the current item's outgoing link or stopper. |
 
-For example, at `C00466` choose **Connect to next item** to account for `C0046B`. No connection to `C00470` is implied. To record a `C0` animation terminator or an `FFFF` end word, mark its defined item as a stopper. No values are interpreted automatically. A stopper can still be a leftover if nothing refers to it.
+Each link covers **one step**. Leftovers never infers a terminator from a value such as `C0` or `FFFF`. To mark a terminator inside an array separately, first define it as its own data item in IDA. Links cannot cross code, gaps, alignment, or segment boundaries.
 
-Marks use item heads, so a structure or array counts as one item. Define a terminator as a separate item if you want to mark it separately. Links cannot cross code, gaps, alignment or segment boundaries. Changing the source size deactivates the mark. Restoring the original layout can reactivate it.
+### Clock Tower script example
 
-**Marks…** lists all marks, even ones hidden from the normal results. Double-click to jump or select one or more rows and choose **Clear selected**. The marks are stored in the private IDA netnode `$ ida_leftovers.manual.v1` and travel with the saved database. The plugin never patches ROM bytes or creates native xrefs. No external rules or configuration files are required. Older presets and settings are ignored.
+In this *Clock Tower* database, a script in `BANKC0` starts at `C00466`. IDA already has references to that address, so it doesn't appear in Leftovers. Search for `C004` with **Hide structures** unchecked. The first three results are the next three commands in the script.
 
-## Integration test
+![Before linking, the C004 search shows 14 findings, starting with set_state, wait_status, and end](docs/images/clock-tower-before.png)
 
-Run `python tests/run.py "<absolute path to the IDA GUI executable>"` using a standalone Python 3 interpreter and a working IDA installation. The runner launches a separate IDA session with a temporary profile, a synthetic Z80 ROM and an isolated database. It checks scanning, filters, colors, live refresh, manual connections, stoppers and mark removal. The helper edits the synthetic database and exits IDA, so use it only through the runner.
+In IDA's disassembly, right-click each command in order and choose the indicated action from **Leftovers**. The structure names come from this database.
+
+| Address | Structure | Action |
+| --- | --- | --- |
+| `C00466` | `vm_opcode_18_call` | Connect to next item → `C0046B` |
+| `C0046B` | `vm_opcode_17_set_state` | Connect to next item → `C00470` |
+| `C00470` | `vm_opcode_1f_wait_status` | Connect to next item → `C00475` |
+| `C00475` | `vm_opcode_00_end` | Mark as stopper |
+
+Open **Marks…** to verify the three links and the stopper.
+
+![Clock Tower marks showing three consecutive links from C00466 through C00475 and a stopper at C00475](docs/images/clock-tower-marks.png)
+
+The same search now shows **11 findings instead of 14**. The three links account for the three commands that disappeared. The stopper records where the script ends. The next finding, `C0047B`, is still visible.
+
+![After linking, the C004 search shows 11 findings starting at C0047B and four saved marks](docs/images/clock-tower-after.png)
+
+### Managing marks
+
+Open **Marks…** to review all marks, including those absent from the results. Double-click a mark to jump to it, or select rows and choose **Clear selected**. Changing the source item's size deactivates its mark. Restoring the original layout can reactivate it.
+
+Scanning is read-only. Adding or clearing a mark updates the private netnode `$ ida_leftovers.manual.v1` in the current IDB. Save the database to keep your marks. ROM bytes and native IDA cross-references stay unchanged.
