@@ -590,6 +590,9 @@ def create_panel(parent):
             self.hide.setToolTip("Hide items starting at IDA entry points and the program start")
             self.hide_structs = W.QCheckBox("Hide structures", self)
             self.hide_structs.setToolTip("Exclude defined structure items from the list and CSV")
+            self.hide_unused = W.QCheckBox("Hide unused_", self)
+            self.hide_unused.setChecked(True)
+            self.hide_unused.setToolTip("Exclude names starting with unused_ from the list and CSV (case-insensitive)")
             marks_button = W.QPushButton("Marks…", self)
             self.mark_count = W.QLabel(self)
             rescan = W.QPushButton("Rescan", self)
@@ -621,7 +624,7 @@ def create_panel(parent):
                 layout.addLayout(line)
 
             bar(self.category, self.segment, self.search)
-            bar(self.live, self.hide, self.hide_structs, None, marks_button, rescan, save)
+            bar(self.live, self.hide, self.hide_structs, self.hide_unused, None, marks_button, rescan, save)
             layout.addWidget(self.table, 1)
             self.mark_buttons = {}
             for key in (PREV, LINK, STOP, CLEAR):
@@ -641,6 +644,7 @@ def create_panel(parent):
             self.segment.currentIndexChanged.connect(self.apply)
             self.hide.toggled.connect(self.apply)
             self.hide_structs.toggled.connect(self.apply)
+            self.hide_unused.toggled.connect(self.apply)
             marks_button.clicked.connect(self.show_marks)
             self.table.setContextMenuPolicy(Qt.CustomContextMenu)
             self.table.customContextMenuRequested.connect(self.mark_menu)
@@ -958,11 +962,13 @@ def create_panel(parent):
             query = self.search.text().strip().casefold()
             hide = self.hide.isChecked()
             hide_structs = self.hide_structs.isChecked()
+            hide_unused = self.hide_unused.isChecked()
             self.model.replace(
                 r for r in self.rows if (not kind or r.category == kind)
                 and (not seg or r.segment == seg)
                 and (not hide or not r.details.startswith("Entry"))
                 and (not hide_structs or not r.is_structure)
+                and (not hide_unused or not r.name.casefold().startswith("unused_"))
                 and (not query or query in f"{r.ea:08x} {r.name} {r.details}".casefold()))
             if selected is not None:
                 for i, row in enumerate(self.model.rows):

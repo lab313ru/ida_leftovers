@@ -72,9 +72,9 @@ def check():
             assert ida_typeinf.idc_parse_types(decl, ida_typeinf.PT_SIL) == 0
             tid = ida_typeinf.get_named_type_tid("TestCommand")
             assert ida_bytes.create_struct(9, 3, tid)
-            assert ida_name.set_name(2, "LooseHandler")
-            assert ida_name.set_name(5, "ScriptBytes")
-            assert ida_name.set_name(9, "InitialCommand")
+            assert ida_name.set_name(2, "UNUSED_LooseHandler")
+            assert ida_name.set_name(5, "Script_unused_Bytes")
+            assert ida_name.set_name(9, "unused_InitialCommand")
             assert ida_segment.add_segm(0, 0x1000, 0x1100, "EMPTY_RAM", "DATA")
             assert ida_bytes.create_byte(0x1080, 1)
             assert not ida_bytes.is_loaded(0x1080)
@@ -93,17 +93,26 @@ def check():
             live = widget.findChildren(QCheckBox)[0]
             if phase == 1:
                 assert widget.findChildren(QComboBox)[1].findText("EMPTY_RAM") == -1
-                assert rows == [("00000000", "Function", "3"), ("00000002", "Loose code", "2"),
-                                ("00000005", "Data", "4"), ("00000009", "Data", "3")]
+                hide_unused = next(c for c in widget.findChildren(QCheckBox)
+                                   if c.text() == "Hide unused_")
+                assert hide_unused.isChecked()
+                assert rows == [("00000000", "Function", "3"), ("00000005", "Data", "4")]
+                hide_unused.click()
+                assert model.rowCount() == 4
                 assert "TestCommand" in model.index(3, 5).data()
                 assert table.horizontalHeader().visualIndex(4) == 1
                 assert [model.index(i, 4).data() for i in range(1, 4)] == [
-                    "LooseHandler", "ScriptBytes", "InitialCommand"]
+                    "UNUSED_LooseHandler", "Script_unused_Bytes", "unused_InitialCommand"]
+                assert ida_name.set_name(2, "LooseHandler")
+                assert ida_name.set_name(5, "ScriptBytes")
                 assert ida_name.set_name(9, "FirstCommand")
                 hide_structs = next(c for c in widget.findChildren(QCheckBox)
                                     if c.text() == "Hide structures")
                 hide_structs.click()
                 assert model.rowCount() == 3 and model.index(2, 0).data() == "00000005"
+                hide_unused.click()
+                assert model.rowCount() == 2
+                hide_unused.click()
                 hide_structs.click()
                 assert model.rowCount() == 4
                 original = table.palette()
@@ -124,6 +133,7 @@ def check():
                 box.setCurrentIndex(1)
                 assert model.rowCount() == 1
                 box.setCurrentIndex(0)
+                hide_unused.click()
                 assert ida_xref.add_dref(2, 7, ida_xref.dr_R | ida_xref.XREF_USER)
                 assert ida_xref.add_cref(3, 4, ida_xref.fl_JN | ida_xref.XREF_USER)
             elif phase == 2:

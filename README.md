@@ -71,6 +71,7 @@ Fall-through can be intentional. Check for indirect callers before changing a bo
 
 - **Navigate** by double-clicking a row or pressing **Enter**. Click a column header to sort. Sizes are decimal IDA address units, usually bytes.
 - **Filter** by category or segment. Search by name, hexadecimal address without `0x`, or text in **Details**, including structure types. **Hide entries** and **Hide structures** narrow the list further.
+- **Hide unused_** is on by default. It hides rows whose **Name** starts with `unused_`, ignoring case. For example, `unused_tiles` and `UNUSED_tiles` are hidden, while `bank_unused_tiles` stays visible. Uncheck it to include those rows in the list and CSV export. The filter leaves analysis, marks, and category totals unchanged.
 - **Live** waits for autoanalysis and refreshes the list after database changes. Turn it off to pause updates. **Rescan** works while paused.
 - **Export CSV** saves the visible rows in their current sort order.
 
